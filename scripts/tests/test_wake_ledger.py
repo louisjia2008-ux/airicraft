@@ -3,6 +3,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import pathlib
+import shutil
 import tempfile
 import unittest
 
@@ -137,6 +138,38 @@ class WakeLedgerTest(unittest.TestCase):
             self.assertEqual(metrics["tokenWindow"], {"startServerTick": 0, "endServerTick": 1200,
                                                       "durationTicks": 1200, "source": "playtest_timeline"})
             self.assertEqual(len(metrics["captureMetadataSources"]), 1)
+
+    def test_playtest_rate_excludes_requests_outside_capture_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = pathlib.Path(tmp)
+            for path in FIXTURE.iterdir():
+                shutil.copyfile(path, target / path.name)
+
+            for start, end, wake_path, expected_tokens in (
+                (100, 160, "W1", 40),       # Include a request at the start.
+                (110, 200, "unknown", 40),  # Include a request at the end.
+                (101, 199, None, 20),     # Only a follow-up is in the window.
+            ):
+                with self.subTest(start=start, end=end):
+                    (target / "playtest.json").write_text(json.dumps({
+                        "timeline": {"startServerTick": str(start), "endServerTick": str(end)}
+                    }))
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        self.assertEqual(wake_ledger.main(["ledger", str(target)]), 0)
+                    ledger = json.loads(output.getvalue())
+                    metrics = ledger["metrics"]
+                    self.assertEqual([r["dispatchServerTick"] for r in ledger["requests"]],
+                                     [100, 110, 200])
+                    self.assertEqual(metrics["initialTurns"], 2)
+                    self.assertEqual(metrics["emptyWakes"], {"unknown": 1})
+                    self.assertEqual(metrics["tokensInWindow"], expected_tokens)
+                    per_minute = round(1200 / (end - start), 6) if wake_path else 0.0
+                    self.assertEqual(metrics["requestsPerMinute"], {
+                        "overall": per_minute,
+                        "byOwner": {"controller": per_minute} if wake_path else {},
+                        "byPath": {wake_path: per_minute} if wake_path else {},
+                    })
 
     def test_single_call_dispatch_skew_does_not_define_a_rate_window(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -275,14 +275,19 @@ def build_ledger(run_dir):
         ((min(ticks), max(ticks)) if ticks else (None, None))
     window_source = "playtest_timeline" if play_window is not None else "planner_submissions_estimate"
     span = window_end - window_start if window_start is not None else 0
+    # Use the explicit Play window for both parts of the rate, while retaining
+    # the full recording for counts and per-request diagnostics.
+    initial_in_window = initial if play_window is None else [
+        request for request in initial
+        if window_start <= request["dispatchServerTick"] <= window_end
+    ]
     per_owner, per_path, empty = Counter(), Counter(), Counter()
-    for request in initial:
-        paths = {wake["path"] for wake in request["wakes"]}
+    for request in initial_in_window:
         per_owner[request["owner"] or "unknown"] += 1
-        for path in paths:
-            per_path[path] += 1
-            if not request["newEvents"] and not request["userTurn"] and not request["baselineRefresh"]:
-                empty[path] += 1
+        per_path.update({wake["path"] for wake in request["wakes"]})
+    for request in initial:
+        if not request["newEvents"] and not request["userTurn"] and not request["baselineRefresh"]:
+            empty.update({wake["path"] for wake in request["wakes"]})
 
     outcome_latency, chat_request_latency, chat_applied_latency = [], [], []
     for event in events:
@@ -340,7 +345,7 @@ def build_ledger(run_dir):
     tokens_complete = bool(in_window) and not token_unknown and not llm_gaps and not window_unplaced
     # Journal/LLM timestamps can differ for one call; that skew is not a run duration.
     rate_span = span if play_window is not None or len(calls) > 1 else 0
-    metrics = {"requestsPerMinute": {"overall": rate(len(initial), rate_span, 1200) if not planner_calls_missing else None,
+    metrics = {"requestsPerMinute": {"overall": rate(len(initial_in_window), rate_span, 1200) if not planner_calls_missing else None,
                                      "byOwner": {key: rate(count, rate_span, 1200) for key, count in sorted(per_owner.items())},
                                      "byPath": {key: rate(count, rate_span, 1200) for key, count in sorted(per_path.items())}},
                "followUpsPerTurn": len(followups) / len(initial) if initial else None,
